@@ -13,6 +13,7 @@ import errno
 import os
 import re
 import sys
+import warnings
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -44,13 +45,35 @@ class ConflictStrategy(Enum):
     AUTO_RENAME = "auto-rename"
 
 
+class FileAction(Enum):
+    RENAME = "rename"
+    SKIP = "skip"
+
+
+def get_full_extension(file_path: Path) -> str:
+    """获取文件的完整扩展名（支持多段扩展名如 .tar.gz）"""
+    name = file_path.name
+    
+    if name.startswith('.') and '.' not in name[1:]:
+        return ''
+    
+    parts = name.split('.')
+    if len(parts) >= 3 and parts[0] != '':
+        return '.' + '.'.join(parts[2:]) if parts[0] == '' else '.' + '.'.join(parts[1:])
+    elif len(parts) == 2 and parts[0] != '':
+        return '.' + parts[1]
+    else:
+        return ''
+
+
 def get_file_modification_date(file_path: Path) -> str:
-    """获取文件修改日期，格式为 YYYY-MM-DD"""
+    """获取文件修改日期，格式为 YYYY-MM-DD，失败时返回当前日期并警告"""
     try:
         timestamp = file_path.stat().st_mtime
         return datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d')
     except Exception as e:
-        raise RenameError(ErrorType.RENAME_FAILED, f"无法获取文件修改日期: {e}")
+        warnings.warn(f"无法获取文件 {file_path.name} 的修改日期，使用当前日期: {e}")
+        return datetime.now().strftime('%Y-%m-%d')
 
 
 def contains_illegal_chars(filename: str) -> tuple[bool, list[str]]:
@@ -76,12 +99,17 @@ def contains_illegal_chars(filename: str) -> tuple[bool, list[str]]:
 
 def filter_illegal_chars(filename: str, replacement: str = '_') -> str:
     """过滤文件名中的非法字符"""
+    original = filename
+    
     if sys.platform == 'win32':
         filename = re.sub(r'[<>:"/\\|?*]', replacement, filename)
     else:
         filename = filename.replace('/', replacement)
     
     filename = ''.join([c for c in filename if ord(c) >= 32])
+    
+    if original != filename:
+        warnings.warn(f"文件名包含非法字符，已替换为: {filename}")
     
     return filename
 
@@ -100,7 +128,12 @@ def get_target_files(folder_path: Path, include_hidden: bool = False) -> list[Pa
 
 
 def parse_template(template: str, sequence: int, original_ext: str, mod_date: str, pad_digits: int) -> str:
-    """解析命名模板，替换占位符"""
+    """解析命名模板，替换占位符
+    
+    扩展名处理规则:
+    - 模板包含 {ext} 时，完全按模板处理，但文件无扩展名时去掉多余的点号
+    - 模板不包含 {ext} 时，自动添加原扩展名（带点号），文件无扩展名时不加多余的点
+    """
     result = template
     
     has_ext_placeholder = '{ext}' in result
@@ -108,19 +141,18 @@ def parse_template(template: str, sequence: int, original_ext: str, mod_date: st
     
     result = result.replace('{n}', str(sequence).zfill(pad_digits))
     
-    if has_ext_placeholder and not ext_without_dot:
-        result = result.replace('.{ext}', '')
-        result = result.replace('{ext}', '')
+    if has_ext_placeholder:
+        if ext_without_dot:
+            result = result.replace('{ext}', ext_without_dot)
+        else:
+            result = result.replace('.{ext}', '')
+            result = result.replace('{ext}', '')
     else:
-        result = result.replace('{ext}', ext_without_dot)
+        if original_ext:
+            result = result + original_ext
     
     if '{date}' in result:
         result = result.replace('{date}', mod_date)
-    
-    if not has_ext_placeholder and original_ext:
-        result = result + original_ext
-    
-    result = result.rstrip('.')
     
     return result
 
@@ -133,28 +165,27 @@ def generate_auto_rename(base_name: str, counter: int) -> str:
     return f"{stem}_{counter}{suffix}"
 
 
-def generate_preview(
+def generate_preview_list(
     files: list[Path], 
     template: str, 
     start_num: int, 
     pad_digits: int,
-    conflict_strategy: ConflictStrategy
-) -> list[tuple[Path, str, str]]:
-    """生成重命名预览清单
+    conflict_strategy: ConflictStrategy,
+    folder_path: Path
+) -> list[tuple[Path, str, str, FileAction]]:
+    """生成重命名预览清单（统一计算自动重命名逻辑）
     
-    返回: [(原文件路径, 预览新文件名, 冲突处理说明), ...]
+    返回: [(原文件路径, 最终新文件名, 冲突处理说明, 操作类型), ...]
     """
     preview_list = []
     used_names = set()
+    existing_files = {f.name for f in folder_path.iterdir() if f.is_file()}
     
     for idx, file_path in enumerate(files):
         sequence = start_num + idx
-        original_ext = file_path.suffix
+        original_ext = get_full_extension(file_path)
         
-        try:
-            mod_date = get_file_modification_date(file_path)
-        except RenameError:
-            mod_date = datetime.now().strftime('%Y-%m-%d')
+        mod_date = get_file_modification_date(file_path)
         
         new_name = parse_template(template, sequence, original_ext, mod_date, pad_digits)
         
@@ -163,22 +194,29 @@ def generate_preview(
             new_name = filter_illegal_chars(new_name)
         
         conflict_note = ""
-        target_path = file_path.parent / new_name
+        action = FileAction.RENAME
+        final_name = new_name
         
-        if target_path.exists() and target_path != file_path:
+        target_path = folder_path / new_name
+        
+        file_already_exists = new_name in existing_files and target_path != file_path
+        name_conflict_within_batch = new_name in used_names
+        
+        if file_already_exists:
             if conflict_strategy == ConflictStrategy.SKIP:
                 conflict_note = "[冲突: 将跳过]"
+                action = FileAction.SKIP
             elif conflict_strategy == ConflictStrategy.OVERWRITE:
                 conflict_note = "[冲突: 将覆盖]"
             elif conflict_strategy == ConflictStrategy.AUTO_RENAME:
                 counter = 1
                 temp_name = new_name
-                while (file_path.parent / temp_name).exists() and (file_path.parent / temp_name) != file_path:
+                while (temp_name in existing_files and (folder_path / temp_name) != file_path) or temp_name in used_names:
                     temp_name = generate_auto_rename(new_name, counter)
                     counter += 1
                 conflict_note = f"[冲突: 将重命名为 {temp_name}]"
-                new_name = temp_name
-        elif new_name in used_names:
+                final_name = temp_name
+        elif name_conflict_within_batch:
             if conflict_strategy == ConflictStrategy.AUTO_RENAME:
                 counter = 1
                 temp_name = new_name
@@ -186,29 +224,33 @@ def generate_preview(
                     temp_name = generate_auto_rename(new_name, counter)
                     counter += 1
                 conflict_note = f"[内部冲突: 将重命名为 {temp_name}]"
-                new_name = temp_name
+                final_name = temp_name
         
-        used_names.add(new_name)
-        preview_list.append((file_path, new_name, conflict_note))
+        used_names.add(final_name)
+        preview_list.append((file_path, final_name, conflict_note, action))
     
     return preview_list
 
 
-def print_preview(preview_list: list[tuple[Path, str, str]]):
+def print_preview(preview_list: list[tuple[Path, str, str, FileAction]]):
     """打印预览清单（显示完整路径）"""
     print("\n" + "=" * 100)
     print("重命名预览清单")
     print("=" * 100)
     
-    for idx, (old_path, new_name, conflict_note) in enumerate(preview_list, 1):
+    for idx, (old_path, new_name, conflict_note, action) in enumerate(preview_list, 1):
         new_path = old_path.parent / new_name
+        action_label = "[将被重命名" if action == FileAction.RENAME else "[将被跳过]"
+        
         print(f"\n{idx}. 原文件: {old_path}")
-        print(f"    新文件: {new_path}")
+        print(f"    新文件: {new_path} {action_label}")
         if conflict_note:
             print(f"    说明: {conflict_note}")
     
     print("\n" + "=" * 100)
-    print(f"共 {len(preview_list)} 个文件将被处理")
+    rename_count = sum(1 for _, _, _, a in preview_list if a == FileAction.RENAME)
+    skip_count = len(preview_list) - rename_count
+    print(f"共 {len(preview_list)} 个文件将被处理 (重命名: {rename_count}, 跳过: {skip_count})")
     print("=" * 100)
 
 
@@ -225,70 +267,53 @@ def confirm_execution() -> bool:
 
 
 def execute_rename(
-    preview_list: list[tuple[Path, str, str]],
+    preview_list: list[tuple[Path, str, str, FileAction]],
     conflict_strategy: ConflictStrategy
 ) -> tuple[int, list[tuple[Path, str, ErrorType, str]]]:
-    """执行重命名操作，返回成功数量和失败列表
+    """执行重命名操作，使用预览时计算好的结果
     
     失败列表格式: [(原文件路径, 新文件名, 错误类型, 错误信息), ...]
     """
     success_count = 0
     failed = []
-    used_names = set()
     
-    for old_path, new_name, _ in preview_list:
+    for old_path, new_name, _, action in preview_list:
+        if action == FileAction.SKIP:
+            continue
+        
         target_path = old_path.parent / new_name
         
         if old_path == target_path:
             success_count += 1
             continue
         
-        if target_path.exists():
-            if conflict_strategy == ConflictStrategy.SKIP:
-                failed.append((old_path, new_name, ErrorType.FILE_EXISTS, "目标文件已存在"))
-                continue
-            elif conflict_strategy == ConflictStrategy.OVERWRITE:
-                try:
-                    target_path.unlink()
-                except PermissionError:
-                    failed.append((old_path, new_name, ErrorType.PERMISSION_ERROR, "无法覆盖目标文件：权限不足"))
-                    continue
-                except Exception as e:
-                    failed.append((old_path, new_name, ErrorType.RENAME_FAILED, f"无法覆盖目标文件：{e}"))
-                    continue
-            elif conflict_strategy == ConflictStrategy.AUTO_RENAME:
-                counter = 1
-                temp_name = new_name
-                while (old_path.parent / temp_name).exists():
-                    temp_name = generate_auto_rename(new_name, counter)
-                    counter += 1
-                target_path = old_path.parent / temp_name
-        
-        if target_path.name in used_names and conflict_strategy == ConflictStrategy.AUTO_RENAME:
-            counter = 1
-            temp_name = target_path.name
-            while temp_name in used_names:
-                temp_name = generate_auto_rename(target_path.name, counter)
-                counter += 1
-            target_path = old_path.parent / temp_name
-        
         try:
+            if target_path.exists():
+                if conflict_strategy == ConflictStrategy.OVERWRITE:
+                    try:
+                        target_path.unlink()
+                    except PermissionError:
+                        failed.append((old_path, new_name, ErrorType.PERMISSION_ERROR, "无法覆盖目标文件：权限不足"))
+                        continue
+                    except Exception as e:
+                        failed.append((old_path, new_name, ErrorType.RENAME_FAILED, f"无法覆盖目标文件：{e}"))
+                        continue
+            
             old_path.rename(target_path)
-            used_names.add(target_path.name)
             success_count += 1
         except PermissionError as e:
-            failed.append((old_path, str(target_path.name), ErrorType.PERMISSION_ERROR, str(e)))
+            failed.append((old_path, new_name, ErrorType.PERMISSION_ERROR, str(e)))
         except FileNotFoundError as e:
-            failed.append((old_path, str(target_path.name), ErrorType.INVALID_FOLDER, str(e)))
+            failed.append((old_path, new_name, ErrorType.INVALID_FOLDER, str(e)))
         except OSError as e:
             error_type = ErrorType.RENAME_FAILED
             if e.errno == errno.EACCES:
                 error_type = ErrorType.PERMISSION_ERROR
             elif e.errno == errno.EEXIST:
                 error_type = ErrorType.FILE_EXISTS
-            failed.append((old_path, str(target_path.name), error_type, str(e)))
+            failed.append((old_path, new_name, error_type, str(e)))
         except Exception as e:
-            failed.append((old_path, str(target_path.name), ErrorType.RENAME_FAILED, str(e)))
+            failed.append((old_path, new_name, ErrorType.RENAME_FAILED, str(e)))
     
     return success_count, failed
 
@@ -329,7 +354,7 @@ def main():
 
 占位符说明:
   {n}   - 序号 (必需，会根据--pad参数补零)
-  {ext} - 原文件扩展名 (不含点号)
+  {ext} - 原文件完整扩展名 (不含点号，支持多段扩展名如 tar.gz)
   {date} - 文件修改日期 (格式: YYYY-MM-DD)
 
 扩展名处理规则:
@@ -389,12 +414,13 @@ def main():
             print("提示: 使用 --include-hidden 选项可以包含隐藏文件")
         sys.exit(1)
     
-    preview_list = generate_preview(
+    preview_list = generate_preview_list(
         files, 
         args.template, 
         args.start, 
         args.pad,
-        conflict_strategy
+        conflict_strategy,
+        folder_path
     )
     print_preview(preview_list)
     
